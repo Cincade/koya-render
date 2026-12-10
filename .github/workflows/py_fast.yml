@@ -1,0 +1,98 @@
+name: py_fast
+run-name: q ${{ inputs.qid }}
+
+# 11 Dec 2026 (projects/atelier/fast/farm_fast.py): the FAST compositor chunk. Differences from py_q.yml (untouched):
+#  * dispatched on main (no job branch, no git clone/push on the Mac): the bundle is a content-addressed encrypted
+#    release asset (asset-cache* on the store repo), named by the bsha/btag inputs;
+#  * cached toolchain: numpy / pillow / opencv in ~/pyfast and ffmpeg in ~/ffmpeg via actions/cache (keys on main),
+#    so a runner is ready in ~15 s instead of pip-installing opencv every chunk;
+#  * the runner fetches only the assets its own frame range uses (fetch_assets.py FIRST COUNT in the bundle).
+# Manual trigger only, no pull_request triggers (forks never see RENDER_KEY). Logs print counts and timings only.
+on:
+  workflow_dispatch:
+    inputs:
+      qid: { description: "queue id", required: true }
+      chunk: { description: "artifact name suffix", required: true }
+      first: { description: "first frame", required: true }
+      count: { description: "frame count", required: true }
+      bsha: { description: "bundle sha256 (asset store)", required: true }
+      btag: { description: "asset store release tag", required: true }
+      store: { description: "asset store repo", required: true }
+
+permissions:
+  contents: read
+
+env:
+  FFMPEG_BUILD: "ffmpeg-n9.1-latest-linux64-gpl-9.1"
+  PYFAST_KEY: "pyfast-py312-np2.4.6-pil12.2.0-cv5.1.0.95"
+
+jobs:
+  chunk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg
+          key: ${{ env.FFMPEG_BUILD }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/pyfast
+          key: ${{ env.PYFAST_KEY }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: chunk
+        env:
+          RENDER_KEY: ${{ secrets.RENDER_KEY }}
+          FIRST: ${{ inputs.first }}
+          COUNT: ${{ inputs.count }}
+          CHUNK: ${{ inputs.chunk }}
+          BSHA: ${{ inputs.bsha }}
+          BTAG: ${{ inputs.btag }}
+          STORE: ${{ inputs.store }}
+        run: |
+          set -euo pipefail
+          RENDER_KEY="$(printf %s "${RENDER_KEY:-}" | tr -d '\r\n')"; export RENDER_KEY
+          [ -n "$RENDER_KEY" ] || { echo "RENDER_KEY secret is not set"; exit 1; }
+          enc() { openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:RENDER_KEY "$@"; }
+          T0=$(date +%s)
+          if ! PYTHONPATH="$HOME/pyfast" python3 -c "import numpy, PIL, cv2" 2>/dev/null; then
+            rm -rf "$HOME/pyfast"; pip install -q --target "$HOME/pyfast" "numpy==2.4.6" "pillow==12.2.0" "opencv-python-headless==5.1.0.95"
+          fi
+          export PYTHONPATH="$HOME/pyfast"
+          if [ ! -x "$HOME/ffmpeg/bin/ffmpeg" ]; then
+            for i in 1 2 3 4 5 6; do
+              rm -rf "${FFMPEG_BUILD}" /tmp/ff.tar.xz
+              if curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/${FFMPEG_BUILD}.tar.xz" -o /tmp/ff.tar.xz && tar xJf /tmp/ff.tar.xz; then break; fi
+              [ "$i" = 6 ] && { echo "ffmpeg download failed"; exit 1; }
+              sleep 20
+            done
+            rm -f /tmp/ff.tar.xz; mv "${FFMPEG_BUILD}" "$HOME/ffmpeg"
+          fi
+          export PATH="$HOME/ffmpeg/bin:$PATH"
+          W="$RUNNER_TEMP/w"; O="$RUNNER_TEMP/out"; E="$RUNNER_TEMP/enc"; mkdir -p "$W" "$O" "$E"
+          for i in 1 2 3 4 5; do curl -fsSL "https://github.com/$STORE/releases/download/$BTAG/$BSHA.enc" -o "$RUNNER_TEMP/b.enc" && break; sleep 3; done
+          enc -d -in "$RUNNER_TEMP/b.enc" | tar xzf - -C "$W"
+          T1=$(date +%s); echo "tools + bundle: $((T1 - T0)) s"
+          if ! (cd "$W" && python3 fetch_assets.py "$FIRST" "$COUNT" && python3 render.py chunk "$FIRST" "$COUNT" "$O") > "$RUNNER_TEMP/chunk.log" 2>&1; then
+            tail -c 4000 "$RUNNER_TEMP/chunk.log" | enc -out "$E/err_${CHUNK}.enc"; echo "chunk failed"; exit 1
+          fi
+          grep -E "^(assets|chunk) " "$RUNNER_TEMP/chunk.log" | sed -E 's/[^ ]*\.(jpg|png|webp)//g' || true
+          echo "render: $(( $(date +%s) - T1 )) s"
+          tar cf - -C "$O" . | enc -out "$E/chunk_${CHUNK}.tar.enc"
+          rm -rf "$W" "$O" "$RUNNER_TEMP/chunk.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ inputs.chunk }}
+          path: ${{ runner.temp }}/enc/chunk_*.tar.enc
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: err-${{ inputs.chunk }}
+          path: ${{ runner.temp }}/enc/err_*.enc
+          retention-days: 1
+          if-no-files-found: ignore
