@@ -1,0 +1,82 @@
+name: cut
+run-name: cut ${{ inputs.qid }}
+
+# 20 Dec 2026: the thumbnail editor's CUT-OUTS (Remove background / Select subject / click-to-select embedding).
+# Mac side: video-editor/motion/tools/thumbs_html/editor/cut/cut_farm.py. Dispatched on main; the bundle (cut_job.py +
+# cut.json + assets.json) is a content-addressed encrypted release asset on the store repo; the picture is an asset too
+# (uploaded once by its sha256). Cached: the Python env (torch CPU, transformers, onnxruntime) and the models.
+# Only the encrypted matte / embedding leave. Manual trigger only (forks never see RENDER_KEY). Logs: timings only.
+on:
+  workflow_dispatch:
+    inputs:
+      qid: { description: "queue id", required: true }
+      bsha: { description: "bundle sha256 (asset store)", required: true }
+      btag: { description: "asset store release tag", required: true }
+      store: { description: "asset store repo", required: true }
+
+permissions:
+  contents: read
+
+env:
+  CUTENV_KEY: "cutenv-py312-torchcpu-tf4.49-ort-v1"
+  CUTHF_KEY: "cuthf-birefnet-hr-gen-lite-sam21large-v1"
+
+jobs:
+  cut:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: ~/cutenv
+          key: ${{ env.CUTENV_KEY }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/cuthf
+          key: ${{ env.CUTHF_KEY }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: cut
+        env:
+          RENDER_KEY: ${{ secrets.RENDER_KEY }}
+          BSHA: ${{ inputs.bsha }}
+          BTAG: ${{ inputs.btag }}
+          STORE: ${{ inputs.store }}
+        run: |
+          set -euo pipefail
+          RENDER_KEY="$(printf %s "${RENDER_KEY:-}" | tr -d '\r\n')"; export RENDER_KEY
+          [ -n "$RENDER_KEY" ] || { echo "RENDER_KEY secret is not set"; exit 1; }
+          enc() { openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -pass env:RENDER_KEY "$@"; }
+          T0=$(date +%s)
+          export PYTHONPATH="$HOME/cutenv" HF_HOME="$HOME/cuthf" HF_HUB_DISABLE_PROGRESS_BARS=1 TRANSFORMERS_VERBOSITY=error
+          if ! python3 -c "import torch, transformers, timm, kornia, einops, cv2, onnxruntime, huggingface_hub" 2>/dev/null; then
+            rm -rf "$HOME/cutenv"
+            pip install -q --disable-pip-version-check --target "$HOME/cutenv" --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+              torch torchvision "transformers>=4.45,<4.50" timm kornia einops opencv-python-headless onnxruntime numpy pillow huggingface_hub
+          fi
+          W="$RUNNER_TEMP/w"; O="$RUNNER_TEMP/out"; E="$RUNNER_TEMP/enc"; mkdir -p "$W" "$O" "$E"
+          for i in 1 2 3 4 5; do curl -fsSL "https://github.com/$STORE/releases/download/$BTAG/$BSHA.enc" -o "$RUNNER_TEMP/b.enc" && break; sleep 3; done
+          enc -d -in "$RUNNER_TEMP/b.enc" | tar xzf - -C "$W"
+          T1=$(date +%s); echo "time tools+bundle $((T1 - T0)) s"
+          if ! (cd "$W" && python3 fetch_assets.py && python3 cut_job.py "$O") > "$RUNNER_TEMP/cut.log" 2>&1; then
+            tail -c 4000 "$RUNNER_TEMP/cut.log" | enc -out "$E/err_cut.enc"; echo "cut failed"; exit 1
+          fi
+          grep -E "^(assets|cut) " "$RUNNER_TEMP/cut.log" | sed -E 's/"img[^,]*,//' || true
+          echo "time cut $(( $(date +%s) - T1 )) s"
+          tar cf - -C "$O" . | enc -out "$E/cut_out.tar.enc"
+          rm -rf "$W" "$O" "$RUNNER_TEMP/cut.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cut
+          path: ${{ runner.temp }}/enc/cut_out.tar.enc
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: err
+          path: ${{ runner.temp }}/enc/err_*.enc
+          retention-days: 1
+          if-no-files-found: ignore
